@@ -7,13 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 )
 
@@ -120,123 +117,26 @@ func (s ServeConfig) ForegroundProxy(port int) string {
 	return ""
 }
 
-// Serve is a tailscale serve running in the foreground, as a child of tailshare. Its config lives
-// only as long as it runs: tailscaled removes it when the child goes, however it goes, and it does
-// not survive a restart. tailshare stops it with Stop.
-type Serve struct {
-	cli    CLI
-	port   int
-	cmd    *exec.Cmd
-	output *lockedBuffer
-	done   chan struct{}
-}
-
-// ServeForeground exposes target (http://127.0.0.1:<port>) on the tailnet, over HTTPS on port, and
-// returns once tailscale serve has taken the port. attr sets how the child is started (its own
-// process group, so a Ctrl-C reaches tailshare alone, which then stops it). started is told about
-// the child as soon as it runs, so it can be stopped even if tailshare has to stop before this returns.
+// ServeBackground exposes target (http://127.0.0.1:<port>) on the tailnet, over HTTPS on port, with
+// tailscale serve --bg: a config that tailscaled keeps, with no process left running for it (a
+// tailscale serve in the foreground grows without bound in memory, in the macOS app at least).
+// tailscale serve --bg replaces what the port did without a word, so check that it is free first.
 // The error carries what tailscale said.
-func (c CLI) ServeForeground(port int, target string, attr *syscall.SysProcAttr, started func(*Serve)) (*Serve, error) {
-	for attempt := 1; ; attempt++ {
-		s, err := c.startServe(port, target, attr, started)
-		if err != nil && strings.Contains(err.Error(), busy) && attempt < 5 {
-			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
-			continue
-		}
-		return s, err
+func (c CLI) ServeBackground(port int, target string) error {
+	if err := c.serve("--bg", "--https="+strconv.Itoa(port), target); err != nil {
+		return err
 	}
-}
-
-func (c CLI) startServe(port int, target string, attr *syscall.SysProcAttr, started func(*Serve)) (*Serve, error) {
-	s := &Serve{cli: c, port: port, output: &lockedBuffer{}, done: make(chan struct{})}
-	s.cmd = exec.Command(c.Path, "serve", "--https="+strconv.Itoa(port), target)
-	s.cmd.Stdout, s.cmd.Stderr = s.output, s.output
-	s.cmd.SysProcAttr = attr
-	if err := s.cmd.Start(); err != nil {
-		return nil, err
+	config, err := c.ServeConfig()
+	if err != nil {
+		return err
 	}
-	go func() {
-		s.cmd.Wait()
-		close(s.done)
-	}()
-	started(s)
-
-	// Running, and holding the port: its config shows in tailscale serve status
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
-		select {
-		case <-s.done:
-			if message := s.Output(); message != "" {
-				return nil, errors.New(message)
-			}
-			return nil, errors.New("tailscale serve exited: " + s.cmd.ProcessState.String())
-		case <-time.After(100 * time.Millisecond):
-		}
-		if config, err := c.ServeConfig(); err == nil && config.ForegroundProxy(port) == target {
-			return s, nil
-		}
+	if got := config.Proxy(port); got != target {
+		return fmt.Errorf("tailscale serve did not take port %d (it proxies to '%s')", port, got)
 	}
-	s.Stop()
-	return nil, errors.New("tailscale serve did not take the port in time")
+	return nil
 }
 
-// PID is the child's process ID, recorded so a share that is gone can have it stopped.
-func (s *Serve) PID() int { return s.cmd.Process.Pid }
-
-// Done is closed when the child exits.
-func (s *Serve) Done() <-chan struct{} { return s.done }
-
-// Output is what the child said.
-func (s *Serve) Output() string { return strings.TrimSpace(s.output.String()) }
-
-// Stop asks the child to stop, kills it if it does not, and waits until its port is free again.
-func (s *Serve) Stop() {
-	Terminate(s.cmd.Process)
-	select {
-	case <-s.done:
-	case <-time.After(5 * time.Second):
-		s.cmd.Process.Kill()
-		<-s.done
-	}
-	s.cli.WaitFree(s.port, 3*time.Second)
-}
-
-// WaitFree waits until tailscale serve no longer uses the port, for up to timeout.
-func (c CLI) WaitFree(port int, timeout time.Duration) {
-	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if config, err := c.ServeConfig(); err != nil || !config.Uses(port) {
-			return
-		}
-	}
-}
-
-// Terminate asks a process to stop: SIGTERM, or on Windows, where that cannot be asked, Kill.
-func Terminate(p *os.Process) {
-	if runtime.GOOS == "windows" {
-		p.Kill()
-		return
-	}
-	p.Signal(syscall.SIGTERM)
-}
-
-type lockedBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (l *lockedBuffer) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuffer) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
-}
-
-// ServeOff turns off what tailscale serve does in the background on port. tailshare serves in the
-// foreground; this is for a config that tailshare 1.0, which used --bg, left behind.
+// ServeOff turns off what tailscale serve does in the background on port.
 func (c CLI) ServeOff(port int) error {
 	return c.serve("--https="+strconv.Itoa(port), "off")
 }

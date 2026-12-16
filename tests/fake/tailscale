@@ -1,10 +1,10 @@
 #!/bin/bash
 # A stand-in for the tailscale CLI, for the parts tailshare uses. It never touches the real tailscale.
 #
-#   FAKE_TAILSCALE_DIR     where it keeps its serve config and its call log: foreground/<port> holds the
-#                          target of a `tailscale serve` running in the foreground, for as long as it
-#                          runs; serve/<port> that of a port served in the background, which tests
-#                          write themselves to play other services (or what tailshare 1.0 left)
+#   FAKE_TAILSCALE_DIR     where it keeps its serve config and its call log: serve/<port> holds the
+#                          target of a port served in the background (`tailscale serve --bg`, which
+#                          tests also write themselves to play other services); foreground/<port> that
+#                          of a `tailscale serve` running in the foreground, for as long as it runs
 #   FAKE_TAILSCALE_STATE   what `status` reports: Running (default), Stopped, NeedsLogin, ...,
 #                          or "down" for a daemon that does not answer
 #   FAKE_TAILSCALE_SERVE   "fail" makes `serve` fail; "denied" fails it as Linux does for a user who is
@@ -69,8 +69,17 @@ case "$*" in
 		port="${2#--https=}"
 		rm -f "$dir/serve/$port"
 		;;
+	"serve --bg --https="*" "*)
+		# In the background: as the real one, it replaces what the port did without a word
+		busy "${FAKE_TAILSCALE_BUSY:-0}" background
+		[[ "${FAKE_TAILSCALE_SERVE:-}" != fail ]] || { echo "serve: HTTPS is not enabled" >&2; exit 1; }
+		[[ "${FAKE_TAILSCALE_SERVE:-}" != denied ]] || { echo "Access denied: serve config denied" >&2; exit 1; }
+		port="${3#--https=}"
+		echo "$4" > "$dir/serve/$port"
+		printf 'Available within your tailnet:\n\nhttps://host.example.ts.net:%s/\n|-- proxy %s\n\nServe started and running in the background.\n' "$port" "$4"
+		;;
 	"serve --https="*" "*)
-		# In the foreground: the config lasts as long as this process does
+		# In the foreground, as tailshare 1.2 and before ran it: the config lasts as long as this process does
 		busy "${FAKE_TAILSCALE_BUSY:-0}" foreground
 		[[ "${FAKE_TAILSCALE_SERVE:-}" != fail ]] || { echo "serve: HTTPS is not enabled" >&2; exit 1; }
 		[[ "${FAKE_TAILSCALE_SERVE:-}" != denied ]] || { echo "Access denied: serve config denied" >&2; exit 1; }

@@ -21,7 +21,7 @@ type Record struct {
 	PID     int
 	Expires string // empty when it never expires
 	Target  string // the local server tailscale serve proxies to: http://127.0.0.1:<port>
-	Serve   int    // the tailscale serve running in the foreground for the share, as a child of it
+	Serve   int    // tailshare 1.2 and before: the tailscale serve it ran in the foreground, in a process group of its own
 	Log     string // where a detached share writes its stderr
 	Tmp     string // a temporary directory of its own, if it has one
 

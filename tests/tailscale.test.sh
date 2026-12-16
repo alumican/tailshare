@@ -153,7 +153,7 @@ test_serve_tries_again_when_another_client_changes_the_config() {
 	export FAKE_TAILSCALE_BUSY=2
 	run "$TAILSHARE" -d -q "$FILES/a.txt"
 	assert_status 0
-	assert_eq "$(grep -c '^serve --https=10443 http' "$FAKE_TAILSCALE_DIR/calls")" 3 "calls to tailscale serve"
+	assert_eq "$(grep -c '^serve --bg --https=10443 http' "$FAKE_TAILSCALE_DIR/calls")" 3 "calls to tailscale serve"
 	run "$TAILSHARE" --stop 10443
 	assert_status 0
 	rm -f "$FAKE_TAILSCALE_DIR"/busy-*
@@ -166,7 +166,7 @@ test_serve_gives_up_when_the_config_stays_busy() {
 	run "$TAILSHARE" -t 3s "$FILES/a.txt"
 	assert_status 1
 	assert_contains "$err" "tailscale serve failed: Another client is changing the serve config; please try again."
-	assert_eq "$(grep -c '^serve --https=10443 http' "$FAKE_TAILSCALE_DIR/calls")" 5 "calls to tailscale serve"
+	assert_eq "$(grep -c '^serve --bg --https=10443 http' "$FAKE_TAILSCALE_DIR/calls")" 5 "calls to tailscale serve"
 	rm -f "$FAKE_TAILSCALE_DIR"/busy-*
 	assert_clean
 }

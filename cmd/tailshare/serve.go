@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,6 +54,13 @@ func serve(o options, a adapter.Adapter, abs string, seconds int) {
 		die("could not find this device's tailnet name")
 	}
 
+	// From choosing a port until tailscale serve has it, no other share may choose: tailscale serve --bg
+	// would hand the port over to the one that asks last. Shares that are gone free theirs first.
+	unlock, err := state.Lock(stateDir())
+	if err != nil {
+		die("cannot lock %s: %v", stateDir(), err)
+	}
+	runningShares()
 	config, err := cli.ServeConfig()
 	if err != nil {
 		die("could not read what tailscale serve uses: %v", err)
@@ -85,16 +91,20 @@ func serve(o options, a adapter.Adapter, abs string, seconds int) {
 		record  state.Record
 		tmp     string
 		server  *http.Server
-		served  atomic.Pointer[tailscale.Serve] // set as soon as tailscale serve runs, even before it has the port
+		target  string // the local server, once tailscale serve proxies the port to it
+		claimed bool   // tailscale serve may proxy the port to target
 		serving bool
 		started bool
 	)
-	stopping := make(chan struct{})
 	logFile := os.Getenv("TAILSHARE_LOG")
 	atExit(func() {
-		close(stopping)
-		if s := served.Load(); s != nil {
-			s.Stop()
+		released := true
+		if claimed {
+			if err := releasePort(cli, state.Record{Port: port, Target: target}); err != nil {
+				// The record stays, for --list or --stop to try again
+				warn(fmt.Sprintf("could not turn off tailscale serve on port %d: %v", port, err))
+				released = false
+			}
 		}
 		if server != nil {
 			server.Close()
@@ -102,7 +112,7 @@ func serve(o options, a adapter.Adapter, abs string, seconds int) {
 		if tmp != "" {
 			os.RemoveAll(tmp)
 		}
-		if record.File != "" {
+		if record.File != "" && released {
 			os.Remove(record.File)
 		}
 		// A detached share that never started leaves its log for the parent, which shows it
@@ -176,7 +186,7 @@ func serve(o options, a adapter.Adapter, abs string, seconds int) {
 	if err != nil {
 		die("cannot start the local server: %v", err)
 	}
-	target := "http://" + listener.Addr().String()
+	target = "http://" + listener.Addr().String()
 	handler := &shareHandler{content: content, token: token, cookie: fmt.Sprintf("tailshare_%d", port), allow: o.allow,
 		main: mainPath, handedOver: handedOver, quiet: o.quiet}
 	server = &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}
@@ -186,30 +196,24 @@ func serve(o options, a adapter.Adapter, abs string, seconds int) {
 		}
 	}()
 
-	serve, err := cli.ServeForeground(port, target, serveProcess(), func(s *tailscale.Serve) { served.Store(s) })
-	if err != nil {
-		served.Store(nil) // it has exited
+	// Even when it fails, it may have taken the port: the cleanup turns it off if so
+	claimed = true
+	if err := cli.ServeBackground(port, target); err != nil {
 		die("tailscale serve failed: %s", serveHint(err))
 	}
 	serving = true
-	go func() {
-		<-serve.Done()
-		select {
-		case <-stopping: // stopped by the cleanup
-		default:
-			die("tailscale serve stopped: %s", serve.Output())
-		}
-	}()
 
 	expires := ""
 	if seconds > 0 {
 		expires = time.Now().Add(time.Duration(seconds) * time.Second).Format("2006-01-02T15:04:05-0700")
 	}
 	record = state.Record{Port: port, URL: shareURL, Adapter: a.Name(), Path: abs, PID: os.Getpid(), Expires: expires,
-		Target: target, Serve: serve.PID(), Log: logFile, Tmp: tmp}
+		Target: target, Log: logFile, Tmp: tmp}
 	if err := state.Write(stateDir(), &record); err != nil {
 		die("cannot record the share: %v", err)
 	}
+	unlock()
+	go watchPort(cli, port, target)
 
 	if o.json {
 		fmt.Println(jsonObject("url", shareURL, "port", port, "adapter", a.Name(), "path", abs, "pid", os.Getpid(), "expires", nullIfEmpty(expires)))
@@ -542,11 +546,11 @@ var portInURL = regexp.MustCompile(`:([0-9]+)/`)
 // MARK: - Running shares
 
 // The records of the shares still running. A share that is gone without cleaning up after itself
-// (killed with -9, or a crash) is cleaned up here.
+// (killed with -9, a crash, or a restart of the machine) is cleaned up here.
 func runningShares() []state.Record {
 	var running []state.Record
 	for _, r := range state.All(stateDir()) {
-		if r.PID > 0 && alive(r.PID) {
+		if isRunning(r) {
 			running = append(running, r)
 		} else {
 			cleanUpAfter(r)
@@ -555,28 +559,86 @@ func runningShares() []state.Record {
 	return running
 }
 
-// Remove what a share that is gone left behind. Its tailscale serve is stopped only if the port still
-// proxies to the share's own local server, so a port something else took since is not touched: the
-// tailscale serve it ran in the foreground (which outlives a share killed with -9), or the config
-// left in the background by tailshare 1.0.
+// A share runs as long as its process does and its local server answers. After a restart, another
+// process may have the share's pid; it does not have its local server. A share that is busy gets
+// three tries, as one that is gone has its port turned off.
+func isRunning(r state.Record) bool {
+	if r.PID <= 0 || !alive(r.PID) {
+		return false
+	}
+	if r.Target == "" {
+		return true
+	}
+	for try := 0; try < 3; try++ {
+		if conn, err := net.DialTimeout("tcp", strings.TrimPrefix(r.Target, "http://"), 2*time.Second); err == nil {
+			conn.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// Remove what a share that is gone left behind. The record stays if tailscale serve could not be
+// turned off, so the next --list or --stop tries again.
 func cleanUpAfter(r state.Record) {
 	if r.Target != "" {
 		if cli, err := tailscale.Find(); err == nil {
-			if config, err := cli.ServeConfig(); err == nil {
-				if r.Serve > 0 && config.ForegroundProxy(r.Port) == r.Target {
-					// While its config is there, the process is still that tailscale serve
-					if process, err := os.FindProcess(r.Serve); err == nil {
-						tailscale.Terminate(process)
-						cli.WaitFree(r.Port, 5*time.Second)
-					}
-				}
-				if config.Proxy(r.Port) == r.Target {
-					cli.ServeOff(r.Port)
-				}
+			if err := releasePort(cli, r); err != nil {
+				warn(fmt.Sprintf("could not turn off tailscale serve on port %d, left by a share that is gone: %v", r.Port, err))
+				return
 			}
 		}
 	}
 	r.Remove()
+}
+
+// Turn off what tailscale serve does on a share's port for the share, and wait until it is gone. Only
+// what proxies to the share's own local server is touched, so a port something else took since is
+// left alone. Besides the config shares make with --bg, this stops the tailscale serve that tailshare
+// 1.2 and before ran in the foreground, which outlives a share killed with -9, and the one the macOS
+// app's tailscale command left running under it (that command is a script that does not exec the app).
+func releasePort(cli tailscale.CLI, r state.Record) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for signal := 0; ; signal++ {
+		config, err := cli.ServeConfig()
+		if err != nil {
+			return err
+		}
+		foreground := r.Serve > 0 && config.ForegroundProxy(r.Port) == r.Target
+		background := config.Proxy(r.Port) == r.Target
+		if !foreground && !background {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("tailscale serve still uses port %d", r.Port)
+		}
+		if foreground && signal%10 == 0 {
+			// While its config is there, the process group is still that tailscale serve's
+			stopGroup(r.Serve, signal >= 30)
+		}
+		if background {
+			if err := cli.ServeOff(r.Port); err != nil {
+				return err
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Stop the share if tailscale serve no longer proxies its port to it: someone turned it off, or gave
+// the port to something else. It cannot be reached any more.
+func watchPort(cli tailscale.CLI, port int, target string) {
+	interval := time.Minute
+	if seconds, err := strconv.ParseFloat(os.Getenv("TAILSHARE_WATCH_INTERVAL"), 64); err == nil && seconds > 0 {
+		interval = time.Duration(seconds * float64(time.Second))
+	}
+	for {
+		time.Sleep(interval)
+		// When tailscale does not answer, as while it restarts, the share waits: its config survives
+		if config, err := cli.ServeConfig(); err == nil && config.Proxy(port) != target {
+			die("tailscale serve no longer serves port %d for this share; it was turned off or given to something else", port)
+		}
+	}
 }
 
 func showShares(o options) {
@@ -598,28 +660,40 @@ func showShares(o options) {
 	}
 }
 
+// Stop shares, and return once their ports are free for a share to take again
 func stopShares(target string) {
-	stopped := 0
+	stopped, failed := 0, 0
 	for _, r := range runningShares() {
 		if target != "all" && strconv.Itoa(r.Port) != target {
 			continue
 		}
 		terminate(r.PID)
 		// Its own cleanup removes the record once the share is down
-		for i := 0; i < 50 && exists(r.File); i++ {
+		for i := 0; i < 50 && exists(r.File) && alive(r.PID); i++ {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if exists(r.File) {
-			// It did not stop in time (or cannot be asked to, on Windows): stop it and clean up for it
+		if alive(r.PID) {
+			// It did not stop in time (or cannot be asked to, on Windows)
 			if process, err := os.FindProcess(r.PID); err == nil {
 				process.Kill()
 			}
-			cleanUpAfter(r)
 		}
+		// Whatever it left: a port it could not turn off, or what tailshare 1.2 and before leave running
+		if cli, err := tailscale.Find(); err == nil && r.Target != "" {
+			if err := releasePort(cli, r); err != nil {
+				warn(fmt.Sprintf("port %d: %v", r.Port, err))
+				failed++
+				continue
+			}
+		}
+		r.Remove()
 		fmt.Fprintf(os.Stderr, "Stopped %s\n", r.URL)
 		stopped++
 	}
-	if stopped == 0 && target != "all" {
+	switch {
+	case failed > 0:
+		die("could not free %d port(s); see %s --list", failed, prog)
+	case stopped == 0 && target != "all":
 		die("nothing is shared on port %s (see %s --list)", target, prog)
 	}
 }

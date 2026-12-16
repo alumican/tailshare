@@ -164,10 +164,22 @@ echo "/$name"
 
 1. The adapter decides what to serve. An adapter of your own fills a temporary directory.
 2. tailshare serves it itself, on a free port of `127.0.0.1`.
-3. It runs `tailscale serve --https=<port> http://127.0.0.1:<port>` in the foreground, as a child, to expose that port to the tailnet. Such a config lasts only as long as the child: tailscale removes it when the child goes, and it does not survive a restart.
-4. When the time is up, on `--once`, Ctrl-C or `--stop`, tailshare stops the child, waits until the port is free, stops its server, and removes the temporary directory and its record.
+3. It runs `tailscale serve --bg --https=<port> http://127.0.0.1:<port>` to expose that port to the tailnet. tailscale keeps that config; no process runs for it. (Up to 1.2, tailshare ran `tailscale serve` in the foreground instead, and with the macOS app that process grew by about 0.4 GB a day.) Since `--bg` would take a port from whatever uses it without a word, tailshare checks the port is free first, and shares starting at the same moment take turns.
+4. While it serves, it checks once a minute that the port still proxies to it. If the config was turned off, or the port given to something else, the share stops with an error, since it can no longer be reached.
+5. When the time is up, on `--once`, Ctrl-C or `--stop`, tailshare turns the port off, stops its server, and removes the temporary directory and its record. `--stop` returns once the port is free, so a share can take it again at once.
 
-Running shares are recorded in `~/.local/state/tailshare/<port>` (or `$TAILSHARE_STATE_DIR`), which is how `--list` and `--stop` find them. A share that is gone without cleaning up after itself (killed with `-9`, a crash) is cleaned up the next time they look: its record, log and temporary directory are removed, and its `tailscale serve` is stopped if the port still points at the share's own server.
+Running shares are recorded in `~/.local/state/tailshare/<port>` (or `$TAILSHARE_STATE_DIR`), which is how `--list` and `--stop` find them. A share that is gone without cleaning up after itself (killed with `-9`, a crash, a restart of the machine) leaves its config behind; the next `tailshare` cleans up after it (sharing, `--list` or `--stop`): its port is turned off if it still points at the share's own server, and its record, log and temporary directory are removed. Until then the port answers with an error, as nothing listens behind it.
+
+### Moving running shares to a new version
+
+A running share keeps the version it was started with. To move the shares running in the background to the `tailshare` on `PATH`, each on the same port (so its URL stays the same), with the same options and the time it has left:
+
+```sh
+scripts/restart-shares --dry-run   # what it would do
+scripts/restart-shares
+```
+
+Do this once after updating from 1.2 or earlier, whose shares grow in memory. It leaves alone, and says why, shares started in a terminal, shares with `--secret` (their URL would change), and shares that would not start again now (their app does not answer, their file is gone).
 
 The local server is needed because the macOS Tailscale app cannot serve files itself: `tailscale serve <path>` is blocked by its sandbox.
 

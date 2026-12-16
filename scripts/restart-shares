@@ -1,0 +1,117 @@
+#!/bin/bash
+# Restart the shares running in the background with the tailshare on PATH: each on the same port, so
+# its URL stays the same, with the same options and the time it has left.
+#
+# For moving shares to a new version. From 1.2 to 1.3 it is needed once: a share of 1.2 runs
+# tailscale serve in the foreground, which grows in memory for as long as the share runs (about 0.4 GB
+# a day each, with the macOS app); a share of 1.3 leaves no process running for it.
+#
+#   scripts/restart-shares            restart them
+#   scripts/restart-shares --dry-run  show what would be run
+#
+# Left as they are, with the reason: shares started in a terminal (restart them there), shares with
+# --secret (the token would change, and the URL with it), shares about to end, and shares that would
+# not start again: an app that does not answer now, a file that is gone.
+set -uo pipefail
+
+dry_run=""
+case "${1:-}" in
+	"") ;;
+	--dry-run) dry_run=1 ;;
+	*) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+
+tailshare="$(command -v tailshare)" || { echo "tailshare is not on PATH" >&2; exit 1; }
+if [[ -n "${TAILSHARE_STATE_DIR:-}" ]]; then
+	state="$TAILSHARE_STATE_DIR"
+elif [[ -n "${XDG_STATE_HOME:-}" ]]; then
+	state="$XDG_STATE_HOME/tailshare"
+else
+	state="$HOME/.local/state/tailshare"
+fi
+echo "With $("$tailshare" -V) ($tailshare)"
+
+# The seconds from now until an expiry such as 2026-01-01T12:00:00+0900 (macOS date, then GNU date)
+seconds_until() {
+	local then
+	then="$(date -j -f '%Y-%m-%dT%H:%M:%S%z' "$1" +%s 2> /dev/null || date -d "$1" +%s)" || return 1
+	echo $((then - $(date +%s)))
+}
+
+# Whether something answers at http://HOST:PORT/...
+answers() {
+	local hostport="${1#http://}"
+	hostport="${hostport%%/*}"
+	local host="${hostport%:*}" port="${hostport##*:}"
+	host="${host#[}" host="${host%]}"
+	(exec 3<> "/dev/tcp/$host/$port") 2> /dev/null
+}
+
+field() {
+	sed -n "s/^$1=//p" "$2"
+}
+
+restarted=0 left=0 failed=0
+# --list first: it cleans up after shares that are gone, so only running ones have records
+"$tailshare" --list > /dev/null 2>&1
+for record in "$state"/[0-9]*; do
+	[[ -f "$record" ]] || continue
+	port="$(field port "$record")" pid="$(field pid "$record")" log="$(field log "$record")"
+	skip() {
+		echo "$port: left as it is: $1"
+		left=$((left + 1))
+	}
+	args="$(ps -o args= -p "$pid" 2> /dev/null)" || { skip "not running"; continue; }
+	# A share in the background was started as: tailshare --time T [options] -- PATH
+	if [[ -z "$log" || "$args" != *" --time "*" -- "* ]]; then
+		skip "started in a terminal; restart it there"
+		continue
+	fi
+	path="${args#* -- }"
+	read -r -a words <<< "${args%% -- *}"
+	options=()
+	i=1
+	while ((i < ${#words[@]})); do
+		case "${words[i]}" in
+			--time | --port) i=$((i + 1)) ;; # set below
+			--json) ;;
+			--secret) skip "--secret: its URL would change"; continue 2 ;;
+			*) options+=("${words[i]}") ;;
+		esac
+		i=$((i + 1))
+	done
+	if [[ "$path" == http://* ]]; then
+		answers "$path" || { skip "nothing answers at $path now, so it would not start again"; continue; }
+	elif [[ ! -e "$path" ]]; then
+		skip "$path is gone, so it would not start again"
+		continue
+	fi
+	time=0
+	expires="$(field expires "$record")"
+	if [[ -n "$expires" ]]; then
+		seconds="$(seconds_until "$expires")" || { skip "cannot read its expiry ($expires)"; continue; }
+		((seconds > 60)) || { skip "it ends within a minute"; continue; }
+		time="${seconds}s"
+	fi
+
+	command=("$tailshare" -d -q --time "$time" --port "$port" ${options[@]+"${options[@]}"} -- "$path")
+	if [[ -n "$dry_run" ]]; then
+		echo "$port: $tailshare --stop $port && ${command[*]}"
+		continue
+	fi
+	if ! "$tailshare" --stop "$port"; then
+		echo "$port: could not stop it" >&2
+		failed=$((failed + 1))
+		continue
+	fi
+	if url="$("${command[@]}")"; then
+		echo "$port: restarted: $url"
+		restarted=$((restarted + 1))
+	else
+		echo "$port: FAILED to start again: ${command[*]}" >&2
+		failed=$((failed + 1))
+	fi
+done
+[[ -n "$dry_run" ]] && exit 0
+echo "Restarted $restarted, left $left, failed $failed."
+((failed == 0))

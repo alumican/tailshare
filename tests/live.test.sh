@@ -51,6 +51,31 @@ test_serve_over_the_tailnet() {
 	assert_clean
 }
 
+# No tailscale serve keeps running for a share, and --stop returns once the port can be taken again
+test_stop_and_share_again_over_the_tailnet() {
+	live
+	echo hi > "$FILES/a.txt"
+	run "$TAILSHARE" -d -j "$FILES/a.txt"
+	assert_status 0
+	local port url
+	port="$(json_get "$out" port)" url="$(json_get "$out" url)"
+	STARTED="$STARTED $(json_get "$out" pid)"
+	local running
+	running="$(ps -axo pid=,command= | grep -F "serve --https=$port " | grep -v -e grep -e /tests/fake/)"
+	[[ -z "$running" ]] || fail "a tailscale serve is running for port $port: $running"
+	run "$TAILSHARE" --stop "$port"
+	assert_status 0
+	serving_on "$port" && fail "port $port is still served after --stop"
+	run "$TAILSHARE" -d -j -p "$port" "$FILES/a.txt"
+	assert_status 0
+	STARTED="$STARTED $(json_get "$out" pid)"
+	assert_eq "$(http_get "$url")" 200 "GET $url"
+	run "$TAILSHARE" --stop "$port"
+	assert_status 0
+	assert_others_untouched
+	assert_clean
+}
+
 test_time_up_over_the_tailnet() {
 	live
 	echo hi > "$FILES/a.txt"
@@ -142,16 +167,20 @@ test_a_port_held_in_the_foreground_is_refused() {
 	while grep -qx "$port" <<< "$before"; do
 		port=$((port + 1000))
 	done
+	# In a process group of its own, stopped as a whole: the macOS app's tailscale command is a script
+	# that runs the app without exec, and the app holds the port
+	set -m
 	"$tailscale_bin" serve --https="$port" http://127.0.0.1:9 > /dev/null 2>&1 < /dev/null &
 	local holder=$!
-	STARTED="$STARTED $holder"
+	set +m
+	STARTED="$STARTED -$holder"
 	wait_until 10 serving_on "$port" || fail "the foreground serve did not start"
 	echo hi > "$FILES/a.txt"
 	run "$TAILSHARE" -t 3s -p "$port" "$FILES/a.txt"
 	assert_status 1
 	assert_contains "$err" "port $port is already used by tailscale serve"
 	# A foreground serve's config goes with it
-	kill -TERM "$holder"
+	kill -TERM -- "-$holder"
 	wait "$holder" 2> /dev/null
 	wait_until 10 eval '! serving_on "$port"' || fail "the foreground serve left port $port behind"
 	assert_others_untouched

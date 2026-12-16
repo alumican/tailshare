@@ -419,18 +419,59 @@ test_home_and_the_root_are_refused() {
 	stop_and_check
 }
 
-test_a_share_stops_when_tailscale_serve_does() {
+# tailscale serve keeps the share's config: no process runs for it, to grow in memory as the macOS
+# app's tailscale serve does in the foreground
+test_no_process_runs_for_tailscale_serve() {
 	echo hi > "$FILES/a.txt"
-	start_foreground -t 0 "$FILES/a.txt"
-	local serve_pid
-	serve_pid="$(sed -n 's/^serve_pid=//p' "$TAILSHARE_STATE_DIR/10443")"
-	[[ -n "$serve_pid" ]] || fail "no serve_pid in the record"
-	kill -TERM "$serve_pid"
+	share -t 0 "$FILES/a.txt"
+	assert_eq "$(grep -c '^serve --bg --https=10443 http://127.0.0.1:' "$FAKE_TAILSCALE_DIR/calls")" 1 "calls to tailscale serve --bg"
+	[[ -s "$FAKE_TAILSCALE_DIR/serve/10443" ]] || fail "no config for port 10443"
+	assert_empty_dir "$FAKE_TAILSCALE_DIR/foreground" "the tailscale serve config in the foreground"
+	pgrep -f "$SANDBOX/bin/tailscale serve" > /dev/null && fail "a tailscale serve is running: $(pgrep -lf "$SANDBOX/bin/tailscale serve")"
+	stop_and_check
+}
+
+test_a_share_stops_when_its_port_is_turned_off() {
+	export TAILSHARE_WATCH_INTERVAL=0.2
+	echo hi > "$FILES/a.txt"
+	start_foreground -t 10s "$FILES/a.txt"
+	tailscale serve --https=10443 off
 	wait "$FG_PID"
 	status=$?
 	out="$(cat "$SANDBOX/fg.out")" err="$(cat "$SANDBOX/fg.err")"
 	assert_status 1
-	assert_contains "$err" "tailscale serve stopped"
+	assert_contains "$err" "tailscale serve no longer serves port 10443 for this share"
+	assert_clean
+}
+
+test_a_share_stops_when_its_port_is_given_to_something_else() {
+	export TAILSHARE_WATCH_INTERVAL=0.2
+	echo hi > "$FILES/a.txt"
+	start_foreground -t 10s "$FILES/a.txt"
+	tailscale serve --bg --https=10443 http://127.0.0.1:1 > /dev/null
+	wait "$FG_PID"
+	status=$?
+	out="$(cat "$SANDBOX/fg.out")" err="$(cat "$SANDBOX/fg.err")"
+	assert_status 1
+	assert_contains "$err" "tailscale serve no longer serves port 10443 for this share"
+	assert_eq "$(cat "$FAKE_TAILSCALE_DIR/serve/10443")" "http://127.0.0.1:1" "what took the port"
+	rm "$FAKE_TAILSCALE_DIR/serve/10443"
+	assert_clean
+}
+
+# Shares that start at the same moment choose different ports, though tailscale serve --bg would let
+# the last one take a port from the others
+test_shares_started_together_take_different_ports() {
+	echo hi > "$FILES/a.txt"
+	local i ports
+	for i in 1 2 3 4; do
+		"$TAILSHARE" -d -j "$FILES/a.txt" > "$SANDBOX/share.$i" 2> /dev/null &
+	done
+	wait
+	ports="$(for i in 1 2 3 4; do json_get "$(cat "$SANDBOX/share.$i")" port; done | sort -u | tr '\n' ' ')"
+	assert_eq "$ports" "10443 11443 12443 13443 " "ports"
+	run "$TAILSHARE" --stop all
+	assert_status 0
 	assert_clean
 }
 
@@ -513,6 +554,72 @@ test_a_killed_share_leaves_a_port_taken_since_alone() {
 	run "$TAILSHARE" --list
 	assert_eq "$(cat "$FAKE_TAILSCALE_DIR/serve/$port")" "http://127.0.0.1:1" "the other service's config"
 	assert_empty_dir "$TAILSHARE_STATE_DIR"
+}
+
+# --stop returns once the port is free, so a share can take it again at once
+test_stop_then_share_on_the_same_port() {
+	echo hi > "$FILES/a.txt"
+	share -p 20443 -t 0 "$FILES/a.txt"
+	run "$TAILSHARE" --stop 20443
+	assert_status 0
+	share -p 20443 -t 0 "$FILES/a.txt"
+	stop_and_check
+}
+
+# A share killed with -9 leaves its config; sharing on its port again takes the port back
+test_a_killed_share_s_port_can_be_taken_again() {
+	echo hi > "$FILES/a.txt"
+	share -p 20443 -t 0 "$FILES/a.txt"
+	kill -KILL "$(json_get "$share" pid)"
+	wait_until 5 gone "$(json_get "$share" pid)"
+	share -p 20443 -t 0 "$FILES/a.txt"
+	stop_and_check
+}
+
+# After a restart of the machine the share is gone, its config is not, and another process may have
+# its pid. That process is not the share: it is left alone, and the config is turned off.
+test_a_share_gone_with_a_restart_is_cleaned_up_after() {
+	sleep 600 &
+	local other=$!
+	STARTED="$STARTED $other"
+	mkdir -p "$FAKE_TAILSCALE_DIR/serve" "$TAILSHARE_STATE_DIR"
+	echo "http://127.0.0.1:1" > "$FAKE_TAILSCALE_DIR/serve/10443"
+	printf 'port=10443\nurl=https://host.example.ts.net:10443/a.txt\nadapter=file\npath=/a.txt\npid=%d\nexpires=\ntarget=http://127.0.0.1:1\nserve_pid=0\n' \
+		"$other" > "$TAILSHARE_STATE_DIR/10443"
+	run "$TAILSHARE" --list --json
+	assert_status 0
+	assert_eq "$out" "" "running shares"
+	gone "$other" && fail "the process that has the share's pid was stopped"
+	assert_clean
+}
+
+# tailshare 1.2 and before ran tailscale serve in the foreground, in a process group of its own, and
+# stopped it with a signal to the process alone. The macOS app's tailscale command is a script that
+# runs the app without exec, so the app was not stopped and kept the port. --stop stops the whole
+# group, and returns once the port is free.
+test_stop_frees_the_port_a_share_of_1_2_left_held() {
+	start_app
+	local target="http://127.0.0.1:$APP_PORT" serve_pid share_pid
+	printf '#!/bin/bash\n"%s" "$@"\n' "$TESTS/fake/tailscale" > "$SANDBOX/tailscale-script"
+	chmod +x "$SANDBOX/tailscale-script"
+	set -m
+	"$SANDBOX/tailscale-script" serve --https=10443 "$target" > /dev/null 2>&1 &
+	serve_pid=$!
+	set +m
+	sleep 600 &
+	share_pid=$!
+	# The whole group, so the teardown stops the fake under the script even if the test fails
+	STARTED="$STARTED -$serve_pid $share_pid"
+	wait_until 5 test -s "$FAKE_TAILSCALE_DIR/foreground/10443" || fail "the foreground tailscale serve did not start"
+	mkdir -p "$TAILSHARE_STATE_DIR"
+	printf 'port=10443\nurl=https://host.example.ts.net:10443/a.txt\nadapter=file\npath=/a.txt\npid=%d\nexpires=\ntarget=%s\nserve_pid=%d\nlog=\ntmp=\n' \
+		"$share_pid" "$target" "$serve_pid" > "$TAILSHARE_STATE_DIR/10443"
+	run "$TAILSHARE" --stop 10443
+	assert_status 0
+	assert_contains "$err" "Stopped https://host.example.ts.net:10443/a.txt"
+	gone "$share_pid" || fail "the share is still running"
+	pgrep -f "tailscale serve --https=10443" > /dev/null && fail "its tailscale serve is still running"
+	assert_clean
 }
 
 test_what_tailshare_1_0_left_is_turned_off() {

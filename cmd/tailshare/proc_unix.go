@@ -23,8 +23,11 @@ func detachedProcess() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true}
 }
 
-// The tailscale serve a share runs, in a process group of its own: a Ctrl-C reaches tailshare
-// alone, which then stops it and waits until the port is free
-func serveProcess() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setpgid: true}
+// Stop a process group: SIGTERM, or SIGKILL when kill is set
+func stopGroup(pgid int, kill bool) {
+	signal := syscall.SIGTERM
+	if kill {
+		signal = syscall.SIGKILL
+	}
+	syscall.Kill(-pgid, signal)
 }
